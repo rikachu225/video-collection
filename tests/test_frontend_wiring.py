@@ -40,11 +40,6 @@ WIRED_ELSEWHERE = {
     # Click handling is bound to the whole .nav-btn class at top level; the id is only
     # used by applyBranding() to relabel it with the custom theater name.
     "nav-theater-btn",
-    # Lives in the legacy single-player view (#view-player). Nothing activates that view
-    # since the popup player replaced it, and this button has had no click handler since
-    # the initial release; applyBranding() only retitles its tooltip. Dead markup, not a
-    # lost listener - remove it together with the view rather than wiring it.
-    "btn-add-theater",
 }
 
 
@@ -573,7 +568,7 @@ console.log(JSON.stringify(out));
 
 def _run_bento(tmp_path, observer, scenario):
     return _run_node(tmp_path, _FAKE_DOM, _BENTO_DOM, _RESIZE_OBSERVER if observer else _NO_RESIZE_OBSERVER,
-                     _app_section("Bento grid"), _app_section("Navigation"), scenario)
+                     _app_section("HTML escaping"), _app_section("Bento grid"), _app_section("Navigation"), scenario)
 
 
 # Every browser the app targets has ResizeObserver; "window" is the fallback without it.

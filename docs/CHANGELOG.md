@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased - 2026-11-02
+## v2.8.4 - 2026-12-30
+### Added
+- **Clip windows of any size.** The popup player snapped back to 95% x 92% of the browser window on release. It now keeps whatever size you give it: the corner drag holds the clip's shape live, **−/+** buttons keep going where the mouse runs out of screen, and an oversized window scrolls. The size is remembered (`free: true` in `folder_layouts.json`); a clip never resized still opens fitted to the screen, as does every clip on screens up to 1024px. Workspace panels keep the clip's shape too, which also lifts their old height limit (the screen); hold `Shift` for a free shape. A popup enlarged past the screen is scaled down to it when its clip opens in the workspace.
+
+### Security
+- **Names are escaped everywhere they enter HTML `[MED]`.** Clip titles, file, folder, playlist and source names went into `innerHTML` templates raw. A title comes from the site a URL was downloaded from, so a hostile page could run script in the app's origin. Every interpolation now goes through `esc()`, and a test scans every template. This also fixes names containing quotes, and apostrophes turning into `&#39;` when a clip was renamed and then added to the theater.
+
+### Fixed
+- **A crash while saving could wipe playlists or the theater `[LOW]`.** The live file was emptied before it was rewritten; a truncated file read as "no data" and the next save made that permanent. Each save now writes `<file>.json.bak` first, and a damaged file is read from it. The copies are git-ignored and removed by the installers (`config.json.bak` holds the AI key too).
+- **Every folder switch left one more background downloader running.** Six folders opened meant six parallel downloads. A flush now retires the old one.
+
+### Performance
+- **Background downloads are capped at 1 GB and wait 1.5s.** Opening a folder used to download all of it, whatever its size. A folder over the cap now streams on demand, and clicking through folders downloads nothing.
+- **Playing and seeking no longer run `ffprobe` per request.** The codec check is remembered per file version (path, mtime, size); a failed check is not.
+- **Folder scans use `os.scandir`**, which returns file types with the listing instead of asking the disk about each file.
+- **Grid renders measure the page once** instead of once per card.
+
+### Removed
+- `vlc_manager.py` (unused since it was shelved), the old single-player view, `isDirectVideoUrl`, `gradient_chars`, the always-empty legacy media root, and three unused CSS variables.
+
+## Dependencies and Python 3.11 - 2026-11-02
 ### Changed
 - **Python 3.11 is now the minimum.** yt-dlp 2026.10.26 requires it, and yt-dlp has to keep updating as sites change, so pinning an older release was not an option. CI now runs Python 3.11 and 3.12 on Ubuntu, Windows and macOS. Python 3.10 installs fail when pip reaches `yt-dlp`.
 - yt-dlp 2026.8.19 -> 2026.10.26. google-genai 2.25.0 -> 2.33.0.

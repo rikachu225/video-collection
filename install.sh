@@ -69,7 +69,7 @@ pip install -r requirements.txt --quiet
 # Clean data directory for fresh start
 if [ -d "data" ]; then
     echo "  Cleaning data folder for fresh setup..."
-    rm -f data/config.json data/theater.json data/playlists.json
+    rm -f data/config.json data/theater.json data/playlists.json data/*.json.bak
 else
     mkdir -p data
 fi

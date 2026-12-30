@@ -21,8 +21,8 @@ Video Collection/
 ├── server.py              ← Flask backend (all API routes, video streaming)
 ├── static/
 │   ├── index.html         ← Single-page app shell (all views/modals)
-│   ├── app.js             ← All frontend logic (~1300 lines)
-│   ├── styles.css          ← All styles (~1200 lines)
+│   ├── app.js             ← All frontend logic (~4000 lines)
+│   ├── styles.css          ← All styles (~2750 lines)
 │   └── favicon.svg        ← Play button icon (cyan-purple gradient)
 ├── data/
 │   ├── config.json        ← Media source paths (user-configurable)
@@ -37,7 +37,6 @@ Video Collection/
 ├── start.sh               ← Linux/Mac launcher
 ├── desktop.py             ← pywebview native window launcher (optional)
 ├── start_desktop.bat      ← Windows launcher for desktop mode
-├── vlc_manager.py         ← VLC overlay manager (SHELVED - airspace problem)
 ├── requirements.txt       ← flask, waitress, pywebview, yt-dlp, google-genai (no flask-cors)
 ├── requirements-dev.txt   ← pytest (test suite only)
 ├── .gitignore             ← venv/, __pycache__/, data/thumbnails/
@@ -138,13 +137,14 @@ state = {
 - `prefetchCache.flush()` called on workspace close — revokes blob URLs, frees memory
 - Context-aware: navigating to a different folder/view flushes old cache automatically
 - Pure JavaScript (fetch + Blob + URL.createObjectURL) — works on all platforms
-- Fetches one video at a time to avoid HDD seek thrashing
+- Fetches one video at a time to avoid HDD seek thrashing. `flush()` bumps `_run` (v2.8.4): the old downloader is suspended at an `await`, and without that it would wake up and join the next folder's queue
+- **Budget (v2.8.4)**: `MAX_BYTES` 1 GB, `START_DELAY` 1.5s. A folder known to be bigger is not prefetched at all (the instant start needs every clip); theater clips carry no size, so there the `Content-Length` header stops the queue
 
 ### Desktop Mode (Optional)
 - `start_desktop.bat` / `python desktop.py` launches pywebview native window
 - WebView2 backend on Windows, webkit on Mac/Linux
 - Same Flask/waitress server runs in background thread
-- No VLC integration (shelved due to WebView2 airspace problem — see vlc_manager.py)
+- No VLC integration (WebView2 airspace problem; the shelved `vlc_manager.py` was removed in v2.8.4)
 
 ### Workspace Layout Persistence
 - Clip objects can have optional `wsLeft`, `wsTop`, `wsWidth`, `wsHeight` fields
@@ -188,6 +188,7 @@ VIDCOL_DATA_DIR=/tmp/vc-test-data python -m pytest -q
 - HTTP Range Request support for seeking (essential for large files)
 - 1MB chunk streaming via generators
 - WMV files get explicit `video/x-ms-wmv` content type
+- The codec check (`_needs_remux`, ffprobe) is cached per path + mtime + size (v2.8.4). `_probe_needs_remux` raises when ffprobe gives no answer, because `lru_cache` never stores an exception; don't turn that into `return False`
 - Cache-Control: public, max-age=86400
 
 ### Thumbnails
@@ -205,7 +206,9 @@ VIDCOL_DATA_DIR=/tmp/vc-test-data python -m pytest -q
 
 ### Drag & Resize (Workspace)
 - Mousedown on panel (not buttons/handles/video) starts drag
-- 4 corner resize handles with per-corner math (tl, tr, bl, br)
+- 4 corner resize handles (tl, tr, bl, br). Panels keep the clip's aspect (`aspectDragWidth`, shared with the popup; v2.8.4); `Shift` = free shape
+- **Popup player**: no upper size. `popupSize({free})` fits to the screen only while the user hasn't resized; `free` is saved with the geometry, and `openWorkspace` scales a `free` entry bigger than the screen down to it (`workspaceGeometry`; popup and workspace share one saved entry per clip). The overlay scrolls, so an oversized window's corner stays reachable
+- **Drags use `captureDrag()`**: Chromium swallows a `mouseup` that lands on a `<video controls>` play bar, which left a resize stuck to the mouse. Any new drag that can end over the player needs it (plus the `e.buttons & 1` check in the move handler)
 - Bounds clamping: 50px minimum visible, top clamped at 0
 - Minimum panel size: 200x150px
 - z-index management: clicked panel goes to front
@@ -277,6 +280,7 @@ Toast container:    9999
 - `data/playlists.json` - saved playlists
 - `data/clip_names.json` - in-app display labels keyed by clip path (disk files never renamed; applied to /api/videos, /api/playlists, and ALL theater responses via `_theater_json()`)
 - `data/folder_layouts.json` - per-folder, per-clip popup geometry AND bento tile sizes (`tileCols`); saves MERGE, never overwrite
+- `data/*.json.bak` - copy of the last save (v2.8.4), written before the live file; `_load_json` reads it when the live file is damaged. `config.json.bak` holds the AI key too. No temp file + rename here on purpose: renames in a cloud-synced folder make "name clash" copies
 - `data/thumbnails/` - generated poster frames
 - `data/service_icons/` - **your own** streaming icons, `<service-id>.png` (drop one in to override)
 - `data/service_icons/auto/` - fetched icon cache + `.miss` negative-cache markers (empty = definite miss, 24h; `timeout` = the lookup timed out, 1h) (written atomically; a stray `.<id>.*.tmp` is a crashed write and safe to delete)
@@ -323,8 +327,8 @@ Toast container:    9999
 flask==3.1.3
 waitress==3.0.2
 pywebview==6.2.1
-yt-dlp==2026.8.19
-google-genai==2.25.0
+yt-dlp==2026.12.12
+google-genai==3.6.1
 ```
 - Optional at runtime: `pywebview` (desktop native window mode), `yt-dlp` (URL video downloads), `google-genai` (AI assistant, Gemini BYOK).
 - `requirements-dev.txt`: `pytest==9.1.1` (test suite only).
@@ -336,7 +340,7 @@ No frontend dependencies. No build step. No npm.
 | # | DON'T | DO INSTEAD |
 |---|-------|------------|
 | 1 | VLC overlay windows over WebView2 | WebView2 airspace problem — GPU surfaces fight. Use HTML5 `<video>` |
-| 2 | `replace_all` edits on common strings | Use unique context strings; replace_all cascades break subsequent edits |
+| 2 | Put a name, title or path into an `innerHTML` template raw | `esc()` it (titles come from other sites); `test_frontend_behaviour.py` scans every template |
 | 3 | Toast z-index lower than workspace | Toast z-index must be 9999 (above workspace 500) |
 | 4 | Hardcode media paths | Use `data/config.json` mediaPaths array |
 | 5 | `start.bat` without `cd /d "%~dp0"` | Required for shell:startup folder compatibility |

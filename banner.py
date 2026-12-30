@@ -45,7 +45,6 @@ if hasattr(sys.stdout, "reconfigure"):
 # ── ANSI primitives ────────────────────────────────────────────────
 RESET = "\033[0m"
 BOLD = "\033[1m"
-DIM = "\033[2m"
 
 
 def rgb(r: int, g: int, b: int) -> str:
@@ -128,21 +127,6 @@ def gradient_rgb(t: float) -> tuple[int, int, int]:
     a = GRADIENT_STOPS[idx]
     b = GRADIENT_STOPS[idx + 1]
     return (_lerp(a[0], b[0], frac), _lerp(a[1], b[1], frac), _lerp(a[2], b[2], frac))
-
-
-def gradient_chars(char: str, width: int) -> str:
-    """Repeat `char` `width` times with the aurora gradient across the run."""
-    if width <= 0:
-        return ""
-    if width == 1:
-        r, g, b = gradient_rgb(0.5)
-        return f"{rgb(r, g, b)}{char}{RESET}"
-    parts: list[str] = []
-    for i in range(width):
-        r, g, b = gradient_rgb(i / (width - 1))
-        parts.append(f"{rgb(r, g, b)}{char}")
-    parts.append(RESET)
-    return "".join(parts)
 
 
 def gradient_text(text: str) -> str:
