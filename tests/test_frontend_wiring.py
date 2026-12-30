@@ -573,7 +573,7 @@ console.log(JSON.stringify(out));
 
 def _run_bento(tmp_path, observer, scenario):
     return _run_node(tmp_path, _FAKE_DOM, _BENTO_DOM, _RESIZE_OBSERVER if observer else _NO_RESIZE_OBSERVER,
-                     _app_section("Bento grid"), _app_section("Navigation"), scenario)
+                     _app_section("HTML escaping"), _app_section("Bento grid"), _app_section("Navigation"), scenario)
 
 
 # Every browser the app targets has ResizeObserver; "window" is the fallback without it.

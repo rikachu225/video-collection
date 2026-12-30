@@ -1877,6 +1877,7 @@ html, body {
 /* Draggable overlay — no centering, popup positions itself */
 .video-popup-overlay.video-popup-draggable-overlay {
   display: block;
+  overflow: auto;   /* a clip window may be bigger than the screen */
 }
 
 .video-popup {

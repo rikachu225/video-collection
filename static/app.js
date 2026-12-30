@@ -7,31 +7,43 @@
 // Background-fetches videos into Blob URLs so workspace opens instantly.
 // Memory is freed when workspace closes or user navigates away.
 const prefetchCache = {
+  MAX_BYTES: 1024 ** 3,   // most to hold at once; a bigger folder streams on demand instead
+  START_DELAY: 1500,      // ms on a folder before fetching, so clicking through costs nothing
+
   _blobs: new Map(),      // path → blobUrl
+  _bytes: 0,              // size of everything in _blobs
+  _full: false,           // budget reached: fetch no more until the next flush
   _pending: new Map(),    // path → AbortController
   _queue: [],             // paths waiting to be fetched
-  _active: false,         // is the queue processor running?
-  _currentContext: null,   // "theater" | folderKey — invalidated on navigation
+  _run: 0,                // bumped by flush(); a downloader from an older run stops itself
+  _active: false,         // is the current run's downloader going (or about to start)?
+  _currentContext: null,  // "theater" | folderKey — invalidated on navigation
 
   /**
    * Start prefetching a list of video paths in the background.
    * Fetches one at a time to avoid HDD seek thrashing.
    * @param {string[]} paths - Video paths to prefetch
    * @param {string} context - Cache context key (e.g. "theater" or folder path)
+   * @param {number} [totalBytes] - Their combined size, when known. Over budget = fetch none:
+   *   the workspace's instant start needs every clip, so part of a huge folder buys nothing.
    */
-  warm(paths, context) {
+  warm(paths, context, totalBytes = 0) {
     // If context changed, flush old cache (user navigated to different view)
     if (context !== this._currentContext) {
       this.flush();
       this._currentContext = context;
     }
+    if (this._full || totalBytes > this.MAX_BYTES) return;
     // Queue only paths not already cached or in-flight
     for (const path of paths) {
       if (!this._blobs.has(path) && !this._pending.has(path) && !this._queue.includes(path)) {
         this._queue.push(path);
       }
     }
-    this._processQueue();
+    if (this._active || this._queue.length === 0) return;
+    this._active = true;
+    const run = this._run;
+    setTimeout(() => this._processQueue(run), this.START_DELAY);
   },
 
   /** Get cached blob URL for a path, or null if not yet cached. */
@@ -41,7 +53,10 @@ const prefetchCache = {
 
   /** Flush all cached blobs and abort pending fetches. Free memory. */
   flush() {
-    // Abort in-flight fetches
+    // The old downloader is suspended at an await and wakes up after this returns. Without
+    // the new run number it would find the NEXT folder's queue and work through it alongside
+    // that folder's own downloader: one more parallel download per folder visited.
+    this._run++;
     for (const [, controller] of this._pending) {
       controller.abort();
     }
@@ -52,20 +67,16 @@ const prefetchCache = {
       URL.revokeObjectURL(blobUrl);
     }
     this._blobs.clear();
+    this._bytes = 0;
+    this._full = false;
     this._active = false;
     this._currentContext = null;
   },
 
   /** Process the queue one item at a time (HDD-friendly). */
-  async _processQueue() {
-    if (this._active || this._queue.length === 0) return;
-    this._active = true;
-
-    while (this._queue.length > 0) {
+  async _processQueue(run) {
+    while (run === this._run && this._queue.length > 0) {
       const path = this._queue.shift();
-      // Skip if already cached (might have been fetched while queued)
-      if (this._blobs.has(path)) continue;
-
       const controller = new AbortController();
       this._pending.set(path, controller);
 
@@ -73,19 +84,23 @@ const prefetchCache = {
         const url = `/api/stream/${encodeURIComponent(path)}`;
         const res = await fetch(url, { signal: controller.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const blob = await res.blob();
-        const blobUrl = URL.createObjectURL(blob);
-        this._blobs.set(path, blobUrl);
-      } catch (e) {
-        if (e.name !== "AbortError") {
-          // Silently skip failed fetches — workspace will fall back to streaming
+        // Theater clips carry no size, so this is where an oversized one shows itself
+        if (this._bytes + Number(res.headers.get("Content-Length") || 0) > this.MAX_BYTES) {
+          controller.abort();
+          if (run === this._run) { this._full = true; this._queue.length = 0; }
+          break;
         }
+        const blob = await res.blob();
+        if (run !== this._run) break;
+        this._blobs.set(path, URL.createObjectURL(blob));
+        this._bytes += blob.size;
+      } catch {
+        // Skip failed and aborted fetches — workspace falls back to streaming
       } finally {
-        this._pending.delete(path);
+        if (this._pending.get(path) === controller) this._pending.delete(path);
       }
     }
-
-    this._active = false;
+    if (run === this._run) this._active = false;
   },
 };
 
@@ -140,6 +155,13 @@ const dom = {
   workspaceOverlay: $("#workspace-overlay"),
   workspaceCanvas: $("#workspace-canvas"),
 };
+
+// ── HTML escaping ────────────────────────────────────────────
+// Clip titles come from whatever site a URL was downloaded from; names and paths come from
+// disk. Everything interpolated into an innerHTML template goes through esc()
+// (tests/test_frontend_behaviour.py checks every template).
+const HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (text) => String(text ?? "").replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
 
 // ── API Helpers ──────────────────────────────────────────────
 const api = {
@@ -268,7 +290,7 @@ function renderBreadcrumb(folderPath) {
   dom.breadcrumb.innerHTML = `
     <span class="crumb-link" data-action="home">Library</span>
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
-    <span class="crumb-current">${folderPath}</span>
+    <span class="crumb-current">${esc(folderPath)}</span>
   `;
   if (chipLabel) chipLabel.textContent = folderPath;
   $(".crumb-link")?.addEventListener("click", () => {
@@ -405,7 +427,7 @@ async function loadFolders() {
         : `<svg class="folder-eye" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
       el.innerHTML = `
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        <span class="folder-name">${folder.name}</span>
+        <span class="folder-name">${esc(folder.name)}</span>
         <span class="folder-count">${folder.count}</span>
         <span class="folder-visibility-toggle" title="${folder.hidden ? "Show folder" : "Hide folder"}">${eyeIcon}</span>
       `;
@@ -491,7 +513,7 @@ function showFolderGrid() {
           <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         </div>
         <div class="folder-card-info">
-          <span class="folder-card-name">${folder.name}</span>
+          <span class="folder-card-name">${esc(folder.name)}</span>
           <span class="folder-card-count">${folder.count} videos</span>
         </div>
       `;
@@ -560,7 +582,8 @@ async function openFolder(folderPath, sourceIndex) {
 
   // Background-prefetch folder videos for instant workspace loading
   const folderPaths = state.currentVideos.map((v) => v.path);
-  if (folderPaths.length > 0) prefetchCache.warm(folderPaths, folderKey);
+  const folderBytes = state.currentVideos.reduce((sum, v) => sum + v.size, 0);
+  if (folderPaths.length > 0) prefetchCache.warm(folderPaths, folderKey, folderBytes);
 
   // New folder content — start at the top, and drop any stale browse scroll memory
   const mainEl = $("#main");
@@ -649,13 +672,17 @@ function gridTracks(grid) {
   // not resolved tracks — only px values are real.
   const tracks = cs.gridTemplateColumns.split(" ")
     .filter((t) => t.endsWith("px")).map(parseFloat).filter((n) => !isNaN(n));
-  return { tracks, gap: parseFloat(cs.columnGap) || 16 };
+  return { tracks, gap: parseFloat(cs.columnGap) || 16, rowGap: parseFloat(cs.rowGap) || 16 };
 }
 
 // Pixel width of a tile spanning `cols` tracks (gaps between them included).
 // Null when the grid has no resolved tracks (e.g. hidden) — callers fall back to measuring.
 function bentoTileWidth(grid, cols) {
   const { tracks, gap } = gridTracks(grid);
+  return spanWidth(tracks, gap, cols);
+}
+
+function spanWidth(tracks, gap, cols) {
   if (!tracks.length) return null;
   const n = Math.max(1, Math.min(cols, tracks.length));
   let w = 0;
@@ -685,24 +712,48 @@ function bentoSpan(card, knownWidth) {
   const grid = card.parentElement;
   if (!grid) return;
   const gap = parseFloat(getComputedStyle(grid).rowGap) || 16;
+  // During a resize drag the column span changes every frame, so clientWidth would be
+  // stale unless we forced a reflow per mousemove. Callers that already know the tile
+  // width (computed from the grid tracks) pass it in instead.
+  const width = knownWidth != null ? knownWidth : (card.clientWidth || 240);
+  setBentoRows(card, width, bentoChrome(card), gap);
+}
+
+// Height of everything below the media (info bar / loop controls): 0 while skipped → typical
+// fallback, self-corrected by the contentvisibilityautostatechange re-span.
+function bentoChrome(card) {
+  let chromeH = 2; // borders
+  for (const el of card.children) {
+    if (el !== card.firstElementChild) chromeH += el.offsetHeight || 48;
+  }
+  return chromeH;
+}
+
+function setBentoRows(card, width, chromeH, gap) {
   // Arithmetic, not measurement: cards use content-visibility:auto, so skipped
   // (off-screen) cards measure as empty placeholders. The media height is pure
   // math — aspect box = clientWidth / ar (the card's own box is always laid out).
   const media = card.firstElementChild; // .video-thumb / .theater-video-wrap
   const ar = parseFloat(media?.style.aspectRatio) || 16 / 9;
-  // During a resize drag the column span changes every frame, so clientWidth would be
-  // stale unless we forced a reflow per mousemove. Callers that already know the tile
-  // width (computed from the grid tracks) pass it in instead.
-  const width = knownWidth != null ? knownWidth : (card.clientWidth || 240);
   const mediaH = width / ar;
-  // Chrome below the media (info bar / loop controls): 0 while skipped → typical
-  // fallback, self-corrected by the contentvisibilityautostatechange re-span.
-  let chromeH = 2; // borders
-  for (const el of card.children) {
-    if (el === media) continue;
-    chromeH += el.offsetHeight || 48;
-  }
   card.style.gridRowEnd = `span ${Math.max(1, Math.ceil((mediaH + chromeH + gap) / (BENTO_ROW + gap)))}`;
+}
+
+// Row spans for tiles whose column spans are set. All reads, then all writes: a write between
+// two reads makes the browser redo the page layout, once per tile.
+function layoutBentoRows(cards, widths, gap) {
+  const chrome = cards.map(bentoChrome);
+  cards.forEach((card, i) => setBentoRows(card, widths[i], chrome[i], gap));
+}
+
+// Size a freshly rendered set of tiles ({ card, cols }), measuring the grid once.
+function layoutBentoCards(grid, items, view, fallback) {
+  const { tracks, gap, rowGap } = gridTracks(grid);
+  const cards = items.map(({ card }) => card);
+  const applied = items.map(({ card, cols }) => applyBentoCols(card, cols, view, fallback, tracks.length));
+  // A hidden grid has no tracks to compute a width from: measure, like bentoSpan does
+  const widths = cards.map((card, i) => spanWidth(tracks, gap, applied[i]) ?? (card.clientWidth || 240));
+  layoutBentoRows(cards, widths, rowGap);
 }
 
 // Re-derive a tile's column span from the stored choice — the same inputs a render uses —
@@ -737,11 +788,12 @@ function reclampBentoGrid(grid) {
   const dragged = (el) => bentoResize && bentoResize.card === el;   // the drag owns its span
   const before = tiles.map((el) => el.style.gridColumnEnd);
   tiles.forEach((el) => { el.style.gridColumnEnd = "span 1"; });
-  const trackCount = gridTracks(grid).tracks.length;
+  const { tracks, rowGap } = gridTracks(grid);
   tiles.forEach((el, i) => {
-    if (dragged(el) || !reapplyBentoCols(el, trackCount)) el.style.gridColumnEnd = before[i];
+    if (dragged(el) || !reapplyBentoCols(el, tracks.length)) el.style.gridColumnEnd = before[i];
   });
-  tiles.forEach((el) => { if (!dragged(el)) bentoSpan(el); });
+  const settled = tiles.filter((el) => !dragged(el));
+  layoutBentoRows(settled, settled.map((el) => el.clientWidth || 240), rowGap);
 }
 
 // Re-clamp whenever a grid's WIDTH changes, whatever changed it: the window, the sidebar
@@ -812,29 +864,31 @@ function renderVideoGrid(videos) {
   }
 
   dom.videoGrid.classList.add("bento");
+  const built = document.createDocumentFragment();
+  const items = [];
   videos.forEach((video) => {
     const card = document.createElement("div");
     card.className = "video-card";
     card.dataset.path = video.path;   // lets a window resize re-read this card's stored tileCols
     card.innerHTML = `
-      <div class="video-thumb" data-path="${video.path}">
+      <div class="video-thumb" data-path="${esc(video.path)}">
         <img class="thumb-img" loading="lazy" decoding="async" alt=""
              src="/api/thumbnail/${encodeURIComponent(video.path)}" />
         <div class="thumb-overlay">
           <svg width="36" height="36" viewBox="0 0 24 24" fill="white" opacity="0.9"><polygon points="5 3 19 12 5 21 5 3"/></svg>
         </div>
-        <button class="add-theater-btn" data-tooltip="Add to ${state.theaterName}" data-video='${JSON.stringify(video).replace(/'/g, "&#39;")}'>
+        <button class="add-theater-btn" data-tooltip="Add to ${esc(state.theaterName)}">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>
-        <button class="delete-video-btn" data-tooltip="Delete video" data-path="${video.path}">
+        <button class="delete-video-btn" data-tooltip="Delete video" data-path="${esc(video.path)}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
         </button>
-        <button class="rename-video-btn" data-tooltip="Rename (in-app label)" data-path="${video.path}">
+        <button class="rename-video-btn" data-tooltip="Rename (in-app label)" data-path="${esc(video.path)}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
         </button>
       </div>
       <div class="video-info">
-        <span class="video-name" title="${video.filename}">${video.name}</span>
+        <span class="video-name" title="${esc(video.filename)}">${esc(video.name)}</span>
         <span class="video-meta">${formatSize(video.size)}</span>
       </div>
     `;
@@ -873,8 +927,7 @@ function renderVideoGrid(videos) {
     // Add to theater button
     card.querySelector(".add-theater-btn").addEventListener("click", (e) => {
       e.stopPropagation();
-      const videoData = JSON.parse(e.currentTarget.dataset.video);
-      addToTheater(videoData);
+      addToTheater(video);   // a rename updates this same object
     });
 
     // Delete video button
@@ -886,13 +939,7 @@ function renderVideoGrid(videos) {
     // Rename (in-app label) button — inline-edits the name; disk file untouched
     card.querySelector(".rename-video-btn").addEventListener("click", (e) => {
       e.stopPropagation();
-      startInlineRename(card.querySelector(".video-name"), video, {
-        onSaved: (newName) => {
-          // Keep the add-to-theater snapshot in sync so a later add carries the label
-          const addBtn = card.querySelector(".add-theater-btn");
-          if (addBtn) addBtn.dataset.video = JSON.stringify(video).replace(/'/g, "&#39;");
-        },
-      });
+      startInlineRename(card.querySelector(".video-name"), video);
     });
 
     // Corner resize handle — same aspect-locked drag as the theater
@@ -926,13 +973,13 @@ function renderVideoGrid(videos) {
     // tile's row span by ~20px. .video-thumb is the media box and is already position:relative.
     thumbEl.appendChild(cardResize);
 
-    dom.videoGrid.appendChild(card);
-    const cardCols = applyBentoCols(
-      card, (state.currentFolderLayouts || {})[video.path]?.tileCols, "browse");
-    bentoSpan(card, bentoTileWidth(dom.videoGrid, cardCols)); // corrected when the thumbnail loads
+    built.appendChild(card);
+    items.push({ card, cols: (state.currentFolderLayouts || {})[video.path]?.tileCols });
     // Re-span the moment content-visibility renders the card for real (on scroll)
     card.addEventListener("contentvisibilityautostatechange", () => bentoSpan(card));
   });
+  dom.videoGrid.appendChild(built);
+  layoutBentoCards(dom.videoGrid, items, "browse"); // corrected as thumbnails load
 }
 
 // ── Inline Rename (in-app display label) ─────────────────────
@@ -1000,6 +1047,26 @@ function startInlineRename(labelEl, clip, opts = {}) {
   input.addEventListener("blur", onBlur);
 }
 
+// ── Clip window sizing ───────────────────────────────────────
+// Popup player and workspace panels: any size the user drags to, always the clip's shape.
+const POPUP_MIN_W = 320;
+
+// Width for a corner drag that keeps the clip's aspect. The pointer rarely moves along the
+// diagonal, so whichever direction asks for the bigger change leads and the other follows.
+function aspectDragWidth(startW, startVideoH, dx, dy, ar, minW) {
+  const byX = startW + dx;
+  const byY = (startVideoH + dy) * ar;
+  return Math.max(minW, Math.round(Math.abs(byX - startW) >= Math.abs(byY - startW) ? byX : byY));
+}
+
+// Popup size for a wanted width. `free` = the user made it this big: no upper limit (the
+// overlay scrolls). Otherwise it is fitted to the screen, so a clip always opens fully visible.
+function popupSize({ width, ar, chrome, viewW, viewH, free }) {
+  let w = Math.max(width, POPUP_MIN_W);
+  if (!free) w = Math.min(w, viewW * 0.95, Math.max(158, viewH * 0.92 - chrome) * ar);
+  return { width: Math.round(w), height: Math.round(w / ar + chrome) };
+}
+
 // ── Play Single Video (Draggable/Resizable Popup) ────────────
 // Cache folder layouts in memory so we don't re-fetch every open
 const folderLayoutCache = {};
@@ -1050,13 +1117,15 @@ async function playVideo(video) {
 
   popup.innerHTML = `
     <div class="video-popup-header">
-      <span class="video-popup-title">${video.folder} / ${video.name}</span>
+      <span class="video-popup-title">${esc(video.folder)} / ${esc(video.name)}</span>
       <div class="video-popup-actions">
-        <button class="cyber-btn accent" data-action="popup-add-theater" data-tooltip="Add to ${state.theaterName}">
+        <button class="cyber-btn accent" data-action="popup-add-theater" data-tooltip="Add to ${esc(state.theaterName)}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          Add to ${state.theaterName}
+          Add to ${esc(state.theaterName)}
         </button>
-        <button class="cyber-btn speed-btn" data-action="popup-speed" data-tooltip="Playback Speed">1x</button>
+        <button class="cyber-btn speed-btn" data-action="popup-smaller" data-tooltip="Smaller window" aria-label="Smaller window">−</button>
+        <button class="cyber-btn speed-btn" data-action="popup-bigger" data-tooltip="Bigger window" aria-label="Bigger window">+</button>
+        <button class="cyber-btn speed-btn" data-action="popup-speed"data-tooltip="Playback Speed">1x</button>
         <button class="cyber-btn speed-btn" data-action="popup-volume" data-tooltip="Volume Boost">100%</button>
         <button class="icon-btn" data-action="popup-close" data-tooltip="Close (Esc)">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -1076,7 +1145,7 @@ async function playVideo(video) {
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
     </div>
-    <video controls autoplay loop src="${getVideoSrc(video)}"></video>
+    <video controls autoplay loop src="${esc(getVideoSrc(video))}"></video>
     <div class="popup-resize-handle" data-resize="se"></div>
   `;
 
@@ -1136,32 +1205,25 @@ async function playVideo(video) {
 
   function onMouseMove(e) {
     if (popupDrag) {
-      popup.style.left = `${e.clientX - popupDrag.startX}px`;
-      popup.style.top = `${e.clientY - popupDrag.startY}px`;
+      // The title bar stays reachable: never above the top, 50px always left on screen
+      popup.style.left = `${Math.max(50 - popup.offsetWidth, e.clientX - popupDrag.startX)}px`;
+      popup.style.top = `${Math.max(0, e.clientY - popupDrag.startY)}px`;
       popup.style.transform = "none";
     }
     if (popupResize) {
-      const newW = Math.max(320, popupResize.startW + (e.clientX - popupResize.startX));
-      const newH = Math.max(200, popupResize.startH + (e.clientY - popupResize.startY));
-      popup.style.width = `${newW}px`;
-      popup.style.height = `${newH}px`;
+      const dx = e.clientX - popupResize.startX, dy = e.clientY - popupResize.startY;
+      if (!dx && !dy) return;   // a plain click on the handle is not a resize
+      popupFree = true;
+      sizePopup(aspectDragWidth(popupResize.startW, popupResize.startH - popupChrome(),
+        dx, dy, popupAspect(), POPUP_MIN_W));
     }
   }
 
   function onMouseUp() {
     if (popupDrag || popupResize) {
-      const wasResize = !!popupResize;
       popupDrag = null;
       popupResize = null;
-      // Free drag, snap on release: correct the window to the video's aspect
-      if (wasResize) snapPopupToAspect();
-      // Save layout on every drag/resize end
-      saveFolderLayout(folderKey, video.path, {
-        left: popup.offsetLeft,
-        top: popup.offsetTop,
-        width: popup.offsetWidth,
-        height: popup.offsetHeight,
-      });
+      savePopupLayout();   // on every drag/resize end
     }
   }
 
@@ -1216,29 +1278,58 @@ async function playVideo(video) {
     }
   }
 
-  // ── Aspect-aware window: fit the popup to the video so bars can't appear ──
+  // ── Aspect-aware window: the popup keeps the video's shape so bars can't appear ──
   const popupVid = popup.querySelector("video");
+  // Set once the user resizes, and saved: that window reopens at the size they gave it.
+  // Small screens always open fitted, whatever size a desktop saved.
+  let popupFree = !!saved?.free && window.innerWidth > 1024;
+  const popupAspect = () =>
+    popupVid.videoWidth && popupVid.videoHeight ? popupVid.videoWidth / popupVid.videoHeight : 16 / 9;
+  const popupChrome = () => popup.querySelector(".video-popup-header").offsetHeight
+                          + popup.querySelector(".popup-loop-bar").offsetHeight;
+
+  function sizePopup(width) {
+    const size = popupSize({
+      width, ar: popupAspect(), chrome: popupChrome(),
+      viewW: window.innerWidth, viewH: window.innerHeight, free: popupFree,
+    });
+    popup.style.width = `${size.width}px`;
+    popup.style.height = `${size.height}px`;
+    return size;
+  }
+
+  function savePopupLayout() {
+    return saveFolderLayout(folderKey, video.path, {
+      left: popup.offsetLeft,
+      top: popup.offsetTop,
+      width: popup.offsetWidth,
+      height: popup.offsetHeight,
+      free: popupFree,
+    });
+  }
+
   function snapPopupToAspect() {
     if (!popupVid.videoWidth || !popupVid.videoHeight) return;
-    const ar = popupVid.videoWidth / popupVid.videoHeight;
-    const chrome = popup.querySelector(".video-popup-header").offsetHeight
-                 + popup.querySelector(".popup-loop-bar").offsetHeight;
     const rect = popup.getBoundingClientRect(); // pre-resize position (transform-safe)
-    const maxH = window.innerHeight * 0.92 - chrome;
-    const maxW = window.innerWidth * 0.95;
-    // Start from the current width, floored so a degenerate/stale saved layout
-    // can't produce a tiny window, then fit the height to the video's aspect.
-    let w = Math.min(Math.max(rect.width, 320), maxW);
-    let videoH = w / ar;
-    if (videoH > maxH) { videoH = Math.max(158, maxH); w = videoH * ar; }
-    if (w > maxW) { w = maxW; videoH = w / ar; }
-    popup.style.width = `${Math.round(w)}px`;
-    popup.style.height = `${Math.round(videoH + chrome)}px`;
-    // Keep the (possibly reshaped) window fully on-screen
-    popup.style.left = `${Math.max(0, Math.min(rect.left, window.innerWidth - Math.round(w)))}px`;
-    popup.style.top = `${Math.max(0, Math.min(rect.top, window.innerHeight - Math.round(videoH + chrome)))}px`;
+    const { width, height } = sizePopup(rect.width);
+    // Keep the (possibly reshaped) window on-screen, or its top-left corner if it is bigger
+    popup.style.left = `${Math.max(0, Math.min(rect.left + overlay.scrollLeft, window.innerWidth - width))}px`;
+    popup.style.top = `${Math.max(0, Math.min(rect.top + overlay.scrollTop, window.innerHeight - height))}px`;
     popup.style.transform = "none";
   }
+
+  // −/+ keep working where the mouse runs out of screen; they scale around the window's centre
+  function stepPopup(factor) {
+    popupFree = true;
+    const { offsetLeft: left, offsetTop: top, offsetWidth: oldW, offsetHeight: oldH } = popup;
+    const { width, height } = sizePopup(oldW * factor);
+    popup.style.left = `${Math.max(0, left - (width - oldW) / 2)}px`;
+    popup.style.top = `${Math.max(0, top - (height - oldH) / 2)}px`;
+    popup.style.transform = "none";
+    savePopupLayout();
+  }
+  popup.querySelector('[data-action="popup-smaller"]').addEventListener("click", () => stepPopup(0.8));
+  popup.querySelector('[data-action="popup-bigger"]').addEventListener("click", () => stepPopup(1.25));
   if (popupVid.readyState >= 1) snapPopupToAspect(); // metadata may already be in (cache)
   popupVid.addEventListener("loadedmetadata", snapPopupToAspect, { once: true });
   popupVid.addEventListener("loadeddata", snapPopupToAspect, { once: true }); // settle pass
@@ -1296,13 +1387,7 @@ async function playVideo(video) {
   document.addEventListener("keydown", onEsc);
 
   function closePopup() {
-    // Save final position before closing
-    saveFolderLayout(folderKey, video.path, {
-      left: popup.offsetLeft,
-      top: popup.offsetTop,
-      width: popup.offsetWidth,
-      height: popup.offsetHeight,
-    });
+    savePopupLayout();   // final position
     const vid = popup.querySelector("video");
     if (vid) { vid.pause(); vid.src = ""; }
     overlay.remove();
@@ -1538,6 +1623,8 @@ function renderTheater() {
   // width no longer depends on clip count and resizing one tile never resizes another.
   const defaultCols = theaterDefaultCols(state.theaterClips.length);
 
+  const built = document.createDocumentFragment();
+  const items = [];
   state.theaterClips.forEach((clip) => {
     const cell = document.createElement("div");
     cell.className = "theater-cell";
@@ -1549,10 +1636,10 @@ function renderTheater() {
 
     cell.innerHTML = `
       <div class="theater-video-wrap">
-        <video class="theater-video" src="${getVideoSrc(clip)}" preload="none" loop muted></video>
+        <video class="theater-video" src="${esc(getVideoSrc(clip))}" preload="none" loop muted></video>
         <div class="theater-cell-overlay">
-          <span class="theater-clip-name">${clip.name}</span>
-          <span class="theater-clip-folder">${clip.cached ? "Cached" : clip.url ? "External URL" : clip.folder}</span>
+          <span class="theater-clip-name">${esc(clip.name)}</span>
+          <span class="theater-clip-folder">${esc(clip.cached ? "Cached" : clip.url ? "External URL" : clip.folder)}</span>
         </div>
         <div class="theater-cell-controls">
           <button class="icon-btn-sm" data-action="fullscreen" data-tooltip="Expand">
@@ -1564,7 +1651,7 @@ function renderTheater() {
           <button class="icon-btn-sm" data-action="rename" data-tooltip="Rename (in-app label)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
           </button>
-          <button class="icon-btn-sm danger-btn" data-action="remove" data-tooltip="Remove from ${state.theaterName}">
+          <button class="icon-btn-sm danger-btn" data-action="remove" data-tooltip="Remove from ${esc(state.theaterName)}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
@@ -1740,13 +1827,13 @@ function renderTheater() {
     // handle's right/bottom anchoring is unchanged.
     wrap.appendChild(resizeHandle);
 
-    dom.theaterGrid.appendChild(cell);
-    // Column span first (it determines the width the row span is derived from).
-    // A stored bentoCols wins; otherwise fall back to the count-based default.
-    const cellCols = applyBentoCols(cell, clip.bentoCols, "theater", defaultCols);
-    bentoSpan(cell, bentoTileWidth(dom.theaterGrid, cellCols)); // corrected when metadata loads
+    built.appendChild(cell);
+    items.push({ card: cell, cols: clip.bentoCols });
     cell.addEventListener("contentvisibilityautostatechange", () => bentoSpan(cell));
   });
+  dom.theaterGrid.appendChild(built);
+  // A stored bentoCols wins; otherwise the count-based default. Corrected as metadata loads.
+  layoutBentoCards(dom.theaterGrid, items, "theater", defaultCols);
 
   // Staggered loading: load videos one-by-one to reduce HDD seek contention
   const theaterVideos = dom.theaterGrid.querySelectorAll(".theater-video");
@@ -1860,7 +1947,7 @@ async function openWorkspace(clips) {
     const layouts = await getFolderLayouts(folderKey);
     state.workspaceClips.forEach((clip) => {
       const saved = layouts[clip.path];
-      if (saved) {
+      if (saved && !saved.free) {   // a popup enlarged past the screen would bury the other panels
         clip.wsLeft = saved.left;
         clip.wsTop = saved.top;
         clip.wsWidth = saved.width;
@@ -1956,7 +2043,7 @@ function buildWorkspacePanels() {
 
     panel.innerHTML = `
       <div class="ws-panel-titlebar">
-        <span class="ws-panel-name">${clip.name}</span>
+        <span class="ws-panel-name">${esc(clip.name)}</span>
         <div class="ws-panel-btns">
           <button class="ws-btn" data-action="ws-toggle-play" data-tooltip="Play/Pause">
             <svg class="icon-play" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -1972,7 +2059,7 @@ function buildWorkspacePanels() {
           </button>
         </div>
       </div>
-      <video class="ws-video" src="${prefetchCache.get(clip.path) || getVideoSrc(clip)}" loop muted preload="${prefetchCache.get(clip.path) ? 'auto' : 'none'}"></video>
+      <video class="ws-video" src="${esc(prefetchCache.get(clip.path) || getVideoSrc(clip))}" loop muted preload="${prefetchCache.get(clip.path) ? 'auto' : 'none'}"></video>
       <div class="ws-scrubber-bar">
         <div class="ws-scrubber-track">
           <div class="ws-scrubber-fill"></div>
@@ -2404,6 +2491,7 @@ async function saveWorkspaceLayout() {
             width: clip.wsWidth,
             height: clip.wsHeight,
             volume: clip.wsVolume,
+            free: false,
           });
         }
       }
@@ -2520,30 +2608,28 @@ document.addEventListener("mousemove", (e) => {
   if (resizeState) {
     wsUserArranged = true;
     const { panel, corner, startX, startY, startW, startH, startLeft, startTop } = resizeState;
-    const dx = e.clientX - startX;
-    const dy = e.clientY - startY;
+    // Left/top corners grow when the pointer moves left/up
+    const west = corner.endsWith("l"), north = corner.startsWith("t");
+    const dx = (e.clientX - startX) * (west ? -1 : 1);
+    const dy = (e.clientY - startY) * (north ? -1 : 1);
+    const vid = panel.querySelector(".ws-video");
 
-    if (corner === "br") {
-      panel.style.width = `${Math.max(200, startW + dx)}px`;
-      panel.style.height = `${Math.max(150, startH + dy)}px`;
-    } else if (corner === "bl") {
-      const newW = Math.max(200, startW - dx);
-      panel.style.width = `${newW}px`;
-      panel.style.left = `${startLeft + startW - newW}px`;
-      panel.style.height = `${Math.max(150, startH + dy)}px`;
-    } else if (corner === "tr") {
-      panel.style.width = `${Math.max(200, startW + dx)}px`;
-      const newH = Math.max(150, startH - dy);
-      panel.style.height = `${newH}px`;
-      panel.style.top = `${startTop + startH - newH}px`;
-    } else if (corner === "tl") {
-      const newW = Math.max(200, startW - dx);
-      panel.style.width = `${newW}px`;
-      panel.style.left = `${startLeft + startW - newW}px`;
-      const newH = Math.max(150, startH - dy);
-      panel.style.height = `${newH}px`;
-      panel.style.top = `${startTop + startH - newH}px`;
+    let newW, newH;
+    if (!e.shiftKey && vid?.videoWidth && vid.videoHeight) {
+      // Keep the clip's shape, so the picture fills the panel at any size, past the screen
+      // included. Shift = free shape (the clip is letterboxed inside it).
+      const ar = vid.videoWidth / vid.videoHeight;
+      const chrome = panel.offsetHeight - vid.offsetHeight;
+      newW = aspectDragWidth(startW, startH - chrome, dx, dy, ar, Math.max(200, Math.round(80 * ar)));
+      newH = Math.round(newW / ar) + chrome;
+    } else {
+      newW = Math.max(200, startW + dx);
+      newH = Math.max(150, startH + dy);
     }
+    panel.style.width = `${newW}px`;
+    panel.style.height = `${newH}px`;
+    if (west) panel.style.left = `${startLeft + startW - newW}px`;
+    if (north) panel.style.top = `${Math.max(0, startTop + startH - newH)}px`;   // titlebar stays reachable
   }
 });
 
@@ -2802,12 +2888,12 @@ function renderPlaylists() {
       <div class="playlist-info">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
         <div>
-          <span class="playlist-name">${pl.name}</span>
+          <span class="playlist-name">${esc(pl.name)}</span>
           <span class="playlist-count">${pl.clips.length} clips</span>
         </div>
       </div>
       <div class="playlist-actions">
-        <button class="cyber-btn small" data-action="load" data-tooltip="Load into ${state.theaterName}">
+        <button class="cyber-btn small" data-action="load" data-tooltip="Load into ${esc(state.theaterName)}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
           Load
         </button>
@@ -2889,7 +2975,7 @@ function openFolderSheet() {
     el.className = "folder-item";
     el.innerHTML = `
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-      <span class="folder-name">${folder.name}</span>
+      <span class="folder-name">${esc(folder.name)}</span>
       <span class="folder-count">${folder.count}</span>`;
     el.addEventListener("click", () => {
       closeFolderSheet();
@@ -3395,8 +3481,8 @@ async function loadSourcesList() {
     item.className = "source-item";
     item.innerHTML = `
       <div class="source-info">
-        <span class="source-name">${src.name}</span>
-        <span class="source-path">${src.path}</span>
+        <span class="source-name">${esc(src.name)}</span>
+        <span class="source-path">${esc(src.path)}</span>
         ${!src.exists ? '<span class="source-missing">Path not found</span>' : `<span class="source-stats">${src.folders} folders, ${src.videos} videos</span>`}
       </div>
       <button class="icon-btn-sm danger-btn" data-action="remove-source" data-index="${src.index}" data-tooltip="Remove Source">
@@ -3520,7 +3606,7 @@ async function browseTo(path) {
     item.className = "folder-picker-item";
     item.innerHTML = `
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-      <span>${dir.name}</span>
+      <span>${esc(dir.name)}</span>
     `;
     item.addEventListener("click", () => browseTo(dir.path));
     list.appendChild(item);
@@ -3822,7 +3908,7 @@ async function importBrowseTo(path) {
       item.className = "folder-picker-item";
       item.innerHTML = `
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-        <span>${dir.name}</span>
+        <span>${esc(dir.name)}</span>
       `;
       item.addEventListener("click", () => importBrowseTo(dir.path));
       list.appendChild(item);
@@ -3836,9 +3922,9 @@ async function importBrowseTo(path) {
       item.className = "folder-picker-item import-file-item";
       const isChecked = importSelectedFiles.some((f) => f.path === file.path);
       item.innerHTML = `
-        <input type="checkbox" class="import-checkbox" data-path="${file.path}" ${isChecked ? "checked" : ""} />
+        <input type="checkbox" class="import-checkbox" data-path="${esc(file.path)}" ${isChecked ? "checked" : ""} />
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-        <span class="import-file-name">${file.name}</span>
+        <span class="import-file-name">${esc(file.name)}</span>
         <span class="import-file-size">${formatSize(file.size)}</span>
       `;
 
