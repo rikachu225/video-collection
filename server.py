@@ -206,21 +206,53 @@ _LEGACY_MEDIA_ROOT = None
 DATA_DIR.mkdir(exist_ok=True)
 
 
+_json_lock = threading.RLock()  # waitress runs 8 threads: no reads while a file is being rewritten
+
+
+def _write_text(path: Path, text: str):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _backup_of(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
 def _load_json(path: Path, default=None):
+    """Read a data file; a damaged one is read from the backup copy _save_json keeps.
+
+    A MISSING file stays missing (deleting one is how a user resets it).
+    """
     if default is None:
         default = {}
-    if path.exists():
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
+    with _json_lock:
+        if not path.exists():
             return default
-    return default
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):  # truncated, not UTF-8, or locked by another program
+            pass
+        try:
+            data = json.loads(_backup_of(path).read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return default
+    app.logger.warning("%s could not be read; using its backup copy", path.name)
+    return data
 
 
 def _save_json(path: Path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    """Write the backup copy, then the live file, so a crash at any point leaves one intact.
+
+    No temp file + rename: installs live in cloud-synced folders, and renaming over a file
+    the sync client is reading makes it produce "name clash" copies.
+    """
+    text = json.dumps(data, indent=2, ensure_ascii=False)  # before touching any file
+    with _json_lock:
+        try:
+            _write_text(_backup_of(path), text)
+        except OSError as e:
+            app.logger.warning("Backup copy of %s not written: %s", path.name, e.strerror)
+        _write_text(path, text)
 
 
 # ── Config Management ────────────────────────────────────────────
@@ -340,6 +372,26 @@ def _resolve_folder_path(folder_name):
     return None, None
 
 
+def _scan_dir(folder):
+    """(subfolders, videos) directly inside `folder`, as DirEntry lists sorted like Path sorts.
+
+    os.scandir gets each entry's type (and, on Windows, its size) with the listing itself;
+    Path.is_file()/stat() cost another disk round trip per file.
+    """
+    dirs, videos = [], []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    dirs.append(entry)
+                elif Path(entry.name).suffix.lower() in VIDEO_EXTENSIONS and entry.is_file():
+                    videos.append(entry)
+            except OSError:
+                continue
+    by_name = lambda e: os.path.normcase(e.name)
+    return sorted(dirs, key=by_name), sorted(videos, key=by_name)
+
+
 def _source_folder_entries(idx, source, excluded, hidden):
     """Browseable folder entries for one media source.
 
@@ -353,11 +405,10 @@ def _source_folder_entries(idx, source, excluded, hidden):
     if not root.exists():
         return entries
     try:
-        children = sorted(root.iterdir())
-    except (OSError, PermissionError):
+        subfolders, direct = _scan_dir(root)
+    except OSError:
         return entries
 
-    direct = [f for f in children if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS]
     if direct:
         entries.append({
             "name": source.get("name", root.name),
@@ -371,12 +422,11 @@ def _source_folder_entries(idx, source, excluded, hidden):
     if source.get("collection"):
         return entries  # collections are flat by design — don't descend
 
-    for item in children:
-        if item.is_dir() and item.name not in excluded:
+    for item in subfolders:
+        if item.name not in excluded:
             try:
-                vids = [f for f in item.iterdir()
-                        if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS]
-            except (OSError, PermissionError):
+                vids = _scan_dir(item.path)[1]
+            except OSError:
                 continue
             if vids:
                 entries.append({
@@ -2204,17 +2254,16 @@ def get_videos(folder):
 
     names = _load_clip_names()
     videos = []
-    for f in sorted(folder_path.iterdir()):
-        if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS:
-            rel = f"{folder}/{f.name}"
-            videos.append({
-                "name": names.get(rel, f.stem),  # in-app label wins over the filename stem
-                "filename": f.name,
-                "folder": folder,
-                "path": rel,
-                "size": f.stat().st_size,
-                "ext": f.suffix.lower(),
-            })
+    for f in _scan_dir(folder_path)[1]:
+        rel, name = f"{folder}/{f.name}", Path(f.name)
+        videos.append({
+            "name": names.get(rel, name.stem),  # in-app label wins over the filename stem
+            "filename": f.name,
+            "folder": folder,
+            "path": rel,
+            "size": f.stat().st_size,
+            "ext": name.suffix.lower(),
+        })
     return jsonify(videos)
 
 
@@ -2225,28 +2274,37 @@ import threading as _threading
 _remux_locks = {}  # path → Lock (prevents concurrent remux of same file)
 
 
+@lru_cache(maxsize=8192)
+def _probe_needs_remux(path: str, mtime_ns: int, size: int) -> bool:
+    """ffprobe's verdict for one version of a file (mtime and size are the cache key).
+
+    Raises when ffprobe gives no answer: lru_cache never stores an exception, so a busy
+    disk or a missing ffprobe is asked again instead of being remembered as "playable".
+    """
+    result = _sp.run(
+        ["ffprobe", "-v", "quiet", "-print_format", "json",
+         "-show_streams", "-select_streams", "a", path],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"ffprobe exited {result.returncode}")
+    codecs = [s.get("codec_name", "").lower() for s in json.loads(result.stdout).get("streams", [])]
+    # Browsers support AAC, MP3, and FLAC in MP4. Everything else is suspect.
+    return any(c and c not in ("aac", "mp3", "flac", "alac") for c in codecs)
+
+
 def _needs_remux(file_path: Path) -> bool:
-    """Check if an MP4 has audio codecs browsers can't play (e.g. Opus in MP4)."""
+    """Check if an MP4 has audio codecs browsers can't play (e.g. Opus in MP4).
+
+    Called for every stream request, and a player sends one per seek: hence the cache.
+    """
     if file_path.suffix.lower() != ".mp4":
         return False
     try:
-        result = _sp.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json",
-             "-show_streams", "-select_streams", "a", str(file_path)],
-            capture_output=True, text=True, timeout=10,
-        )
-        if result.returncode != 0:
-            return False
-        import json as _json
-        data = _json.loads(result.stdout)
-        for stream in data.get("streams", []):
-            codec = stream.get("codec_name", "").lower()
-            # Browsers support AAC, MP3, and FLAC in MP4. Everything else is suspect.
-            if codec and codec not in ("aac", "mp3", "flac", "alac"):
-                return True
+        st = file_path.stat()
+        return _probe_needs_remux(str(file_path), st.st_mtime_ns, st.st_size)
     except Exception:
-        pass
-    return False
+        return False
 
 
 def _get_remux_path(file_path: Path) -> Path:
