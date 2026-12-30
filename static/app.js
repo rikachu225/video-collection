@@ -1057,6 +1057,15 @@ function aspectDragWidth(startW, startVideoH, dx, dy, ar, minW) {
   return Math.max(minW, Math.round(Math.abs(byX - startW) >= Math.abs(byY - startW) ? byX : byY));
 }
 
+// Keep sending a drag's mouse events to the element it started on. Without this a mouseup that
+// lands on a <video>'s built-in controls is swallowed by the browser and the drag never ends.
+// `except`: things inside the element that stay clickable.
+function captureDrag(el, except) {
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button === 0 && !(except && e.target.closest(except))) el.setPointerCapture(e.pointerId);
+  });
+}
+
 // Popup size for a wanted width. `free` = the user made it this big: no upper limit (the
 // overlay scrolls). Otherwise it is fitted to the screen, so a clip always opens fully visible.
 function popupSize({ width, ar, chrome, viewW, viewH, free }) {
@@ -1188,6 +1197,7 @@ async function playVideo(video) {
 
   // ── Drag from header ──
   let popupDrag = null;
+  captureDrag(popup.querySelector(".video-popup-header"), "button");
   popup.querySelector(".video-popup-header").addEventListener("mousedown", (e) => {
     if (e.target.closest("button")) return;
     e.preventDefault();
@@ -1200,6 +1210,7 @@ async function playVideo(video) {
   // ── Resize from corner handle ──
   let popupResize = null;
   let popupDragEnded = false;
+  captureDrag(popup.querySelector(".popup-resize-handle"));
   popup.querySelector(".popup-resize-handle").addEventListener("mousedown", (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1212,6 +1223,8 @@ async function playVideo(video) {
   });
 
   function onMouseMove(e) {
+    // Moving with no button held: the release never reached us, so end the drag here
+    if ((popupDrag || popupResize) && !(e.buttons & 1)) { onMouseUp(); return; }
     if (popupDrag) {
       // The title bar stays reachable: never above the top, 50px always left on screen
       popup.style.left = `${Math.max(50 - popup.offsetWidth, e.clientX - popupDrag.startX)}px`;
@@ -2216,6 +2229,7 @@ function buildWorkspacePanels() {
 
     // Resize handles (all four corners)
     panel.querySelectorAll(".ws-panel-resize-handle").forEach((handle) => {
+      captureDrag(handle);
       handle.addEventListener("mousedown", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -2590,6 +2604,8 @@ document.addEventListener("mousemove", (e) => {
       bentoSpan(b.card, cols * b.track + (cols - 1) * b.gap);
     }
   }
+  // Moving with no button held: the release never reached us, so end the drag here
+  if ((dragState || resizeState) && !(e.buttons & 1)) dragState = resizeState = null;
   if (dragState) {
     wsUserArranged = true;   // set on real movement, so a click that only raises a panel doesn't count
     const { panel, startX, startY } = dragState;

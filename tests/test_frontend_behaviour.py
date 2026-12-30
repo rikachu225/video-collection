@@ -190,6 +190,33 @@ def test_an_oversized_popup_can_be_scrolled_to_its_corner():
     assert re.search(r"overflow:\s*auto", rule)
 
 
+@needs_node
+def test_a_drag_handle_keeps_the_pointer_until_it_is_released(tmp_path):
+    """The browser's own video controls swallow a mouseup that lands on them, so a resize
+    released over the play bar never ended. Pointer capture sends the release to the handle."""
+    out = _sizing(tmp_path, """(() => {
+      const held = []; let down;
+      const el = { addEventListener: (type, fn) => { if (type === "pointerdown") down = fn; },
+                   setPointerCapture: (id) => held.push(id) };
+      const on = (button) => ({ closest: (sel) => (button && sel === "button" ? {} : null) });
+      captureDrag(el, "button");
+      down({ button: 0, pointerId: 7, target: on(false) });   // the handle itself
+      down({ button: 0, pointerId: 8, target: on(true) });    // a button in it must stay clickable
+      down({ button: 2, pointerId: 9, target: on(false) });   // right click
+      return held; })()""")
+    assert out == [7]
+
+
+def test_every_clip_window_drag_ends_when_the_mouse_is_released():
+    popup = APP[APP.index("async function playVideo"):APP.index("// ── Theater ─")]
+    assert popup.count("captureDrag(") == 2                    # header and corner
+    move = popup[popup.index("function onMouseMove"):popup.index("function onMouseUp")]
+    assert "e.buttons & 1" in move                             # safety net: a release nobody reported
+    assert "captureDrag(handle)" in APP[APP.index("function buildWorkspacePanels"):]
+    glob = APP[APP.index("// Global mouse handlers for drag & resize"):]
+    assert re.search(r"\(dragState \|\| resizeState\) && !\(e\.buttons & 1\)", glob)
+
+
 def test_releasing_a_resize_over_the_backdrop_does_not_close_the_player():
     """The shape lock can leave the pointer outside the window; the click that follows mouseup
     then lands on the overlay, whose click handler closes the popup."""
