@@ -64,6 +64,7 @@ if exist "data" (
     del /q "data\config.json" 2>nul
     del /q "data\theater.json" 2>nul
     del /q "data\playlists.json" 2>nul
+    del /q "data\*.json.bak" 2>nul
 ) else (
     mkdir data
 )

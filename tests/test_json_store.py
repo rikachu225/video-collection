@@ -86,6 +86,20 @@ def test_a_reader_never_sees_a_half_written_file(server, tmp_path, monkeypatch):
     assert len(lookups) == 40
 
 
+def test_deleting_the_config_also_replaces_the_key_in_its_backup(server):
+    server._save_config({"geminiApiKey": "old-key", "mediaPaths": []})
+    server.CONFIG_FILE.unlink()
+    server._load_config()                                       # the next start
+    assert "old-key" not in server._backup_of(server.CONFIG_FILE).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("script", ["install.bat", "install.sh"])
+def test_a_fresh_install_deletes_the_backup_copies_too(script):
+    """They hold the previous owner's Gemini key and would bring old data back."""
+    text = (ROOT / script).read_text(encoding="utf-8").replace("\\", "/")
+    assert "data/*.json.bak" in text
+
+
 def test_backup_copies_are_git_ignored():
     """config.json.bak holds the Gemini key, exactly like config.json."""
     for name in ("config", "theater", "playlists", "folder_layouts", "clip_names"):

@@ -17,7 +17,7 @@ A self-hosted, zero-build web media center for browsing, playing, and managing p
 - **Folder-based navigation** — browse your library organized by folders
 - **Bento grid** — tiles honor each clip's true aspect ratio: portrait (9:16) clips render as tall tiles and landscape tiles tetris-fill the gaps around them (dense masonry) — no black bars, no wasted space
 - **Hover preview** — tiles auto-play muted on hover. Cards render as lazy thumbnails and only spin up a live `<video>` on hover, so a 100-video folder costs a few JPEG fetches instead of 100 open streams
-- **Aspect-aware popup player** — click a clip to watch in a draggable, resizable window that sizes itself to the video (portrait opens tall; resizing snaps to the video's shape, so it's never letterboxed)
+- **Aspect-aware popup player** — click a clip to watch in a draggable, resizable window that sizes itself to the video (portrait opens tall; resizing keeps the video's shape, so it's never letterboxed). Make it as big as you like, past the screen too: drag the corner or use **−/+**, and scroll around
 - **Download from a URL** — paste a YouTube / TikTok / X / direct link and download it straight into a folder or the theater (via `yt-dlp`, transcoded to browser-friendly H.264/AAC)
 - **Import & organize** — import local files into folders, create new collections, hide folders, and search instantly
 - **Multi-source** — add multiple video directories from Settings
@@ -32,10 +32,10 @@ A self-hosted, zero-build web media center for browsing, playing, and managing p
 
 ### 🖥️ Workspace Mode
 - **Fullscreen multi-panel layout** — drag and resize video panels freely
-- **4-corner resize handles** — precision layout control
+- **4-corner resize handles** — panels keep the clip's shape at any size; hold `Shift` for a free shape
 - **Save/restore layouts** — panel positions persist across sessions
 - **Auto-tile** — intelligent default layout if no saved positions
-- **Video prefetch cache** — background-loads videos for instant workspace playback
+- **Video prefetch cache** — background-loads folders up to 1 GB for instant workspace playback (bigger ones stream)
 
 ### 📋 Playlists
 - **Save/load named playlists** — organize different video collections
