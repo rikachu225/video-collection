@@ -1927,6 +1927,12 @@ html, body {
   margin-left: 12px;
 }
 
+/* A narrow window has no room for the button's text; its icon and tooltip stay */
+.video-popup-draggable { container-type: inline-size; }
+@container (max-width: 520px) {
+  .popup-btn-label { display: none; }
+}
+
 .video-popup video {
   width: 100%;
   flex: 1;

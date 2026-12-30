@@ -734,11 +734,14 @@ function setBentoRows(card, width, chromeH, gap) {
   card.style.gridRowEnd = `span ${Math.max(1, Math.ceil((mediaH + chromeH + gap) / (BENTO_ROW + gap)))}`;
 }
 
-// Row spans for tiles whose column spans are set. All reads, then all writes: a write between
-// two reads makes the browser redo the page layout, once per tile.
+// Row spans for tiles whose column spans are set. One caption height serves all: a grid's tiles
+// share the same one-line caption, and reading each makes the browser lay out every tile,
+// off-screen ones included. A tile that does differ is re-spanned from its own height when it
+// scrolls into view (contentvisibilityautostatechange) or its media loads.
 function layoutBentoRows(cards, widths, gap) {
-  const chrome = cards.map(bentoChrome);
-  cards.forEach((card, i) => setBentoRows(card, widths[i], chrome[i], gap));
+  if (!cards.length) return;
+  const chrome = bentoChrome(cards[0]);
+  cards.forEach((card, i) => setBentoRows(card, widths[i], chrome, gap));
 }
 
 // Size a freshly rendered set of tiles ({ card, cols }), measuring the grid once.
@@ -1062,6 +1065,15 @@ function popupSize({ width, ar, chrome, viewW, viewH, free }) {
   return { width: Math.round(w), height: Math.round(w / ar + chrome) };
 }
 
+// Popup and workspace panel share one saved geometry per clip. A popup enlarged past the screen
+// (`free`) would bury every other panel, so it is scaled down to fit there.
+function workspaceGeometry({ left, top, width, height, free }, viewW, viewH) {
+  if (!free || (width <= viewW && height <= viewH)) return { left, top, width, height };
+  const scale = Math.min(viewW / width, viewH / height) * 0.9;
+  const w = Math.round(width * scale), h = Math.round(height * scale);
+  return { left: Math.max(0, Math.min(left, viewW - w)), top: Math.max(0, Math.min(top, viewH - h)), width: w, height: h };
+}
+
 // ── Play Single Video (Draggable/Resizable Popup) ────────────
 // Cache folder layouts in memory so we don't re-fetch every open
 const folderLayoutCache = {};
@@ -1116,7 +1128,7 @@ async function playVideo(video) {
       <div class="video-popup-actions">
         <button class="cyber-btn accent" data-action="popup-add-theater" data-tooltip="Add to ${esc(state.theaterName)}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          Add to ${esc(state.theaterName)}
+          <span class="popup-btn-label">Add to ${esc(state.theaterName)}</span>
         </button>
         <button class="cyber-btn speed-btn" data-action="popup-smaller" data-tooltip="Smaller window" aria-label="Smaller window">−</button>
         <button class="cyber-btn speed-btn" data-action="popup-bigger" data-tooltip="Bigger window" aria-label="Bigger window">+</button>
@@ -1187,6 +1199,7 @@ async function playVideo(video) {
 
   // ── Resize from corner handle ──
   let popupResize = null;
+  let popupDragEnded = false;
   popup.querySelector(".popup-resize-handle").addEventListener("mousedown", (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1218,6 +1231,10 @@ async function playVideo(video) {
     if (popupDrag || popupResize) {
       popupDrag = null;
       popupResize = null;
+      // The shape lock can leave the pointer over the backdrop; the click that always follows
+      // mouseup (same task, so before this timeout) must not count as a click to close.
+      popupDragEnded = true;
+      setTimeout(() => { popupDragEnded = false; }, 0);
       savePopupLayout();   // on every drag/resize end
     }
   }
@@ -1227,7 +1244,7 @@ async function playVideo(video) {
 
   // Close on overlay click (outside popup)
   overlay.addEventListener("click", (e) => {
-    if (e.target === overlay) closePopup();
+    if (e.target === overlay && !popupDragEnded) closePopup();
   });
 
   popup.querySelector('[data-action="popup-close"]').addEventListener("click", closePopup);
@@ -1934,11 +1951,12 @@ async function openWorkspace(clips) {
     const layouts = await getFolderLayouts(folderKey);
     state.workspaceClips.forEach((clip) => {
       const saved = layouts[clip.path];
-      if (saved && !saved.free) {   // a popup enlarged past the screen would bury the other panels
-        clip.wsLeft = saved.left;
-        clip.wsTop = saved.top;
-        clip.wsWidth = saved.width;
-        clip.wsHeight = saved.height;
+      if (saved) {
+        const g = workspaceGeometry(saved, window.innerWidth, window.innerHeight);
+        clip.wsLeft = g.left;
+        clip.wsTop = g.top;
+        clip.wsWidth = g.width;
+        clip.wsHeight = g.height;
       }
     });
   } else {

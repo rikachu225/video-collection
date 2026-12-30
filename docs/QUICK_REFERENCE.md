@@ -207,7 +207,7 @@ VIDCOL_DATA_DIR=/tmp/vc-test-data python -m pytest -q
 ### Drag & Resize (Workspace)
 - Mousedown on panel (not buttons/handles/video) starts drag
 - 4 corner resize handles (tl, tr, bl, br). Panels keep the clip's aspect (`aspectDragWidth`, shared with the popup; v2.8.4); `Shift` = free shape
-- **Popup player**: no upper size. `popupSize({free})` fits to the screen only while the user hasn't resized; `free` is saved with the geometry, and `openWorkspace` ignores `free` entries (popup and workspace share one saved entry per clip). The overlay scrolls, so an oversized window's corner stays reachable
+- **Popup player**: no upper size. `popupSize({free})` fits to the screen only while the user hasn't resized; `free` is saved with the geometry, and `openWorkspace` scales a `free` entry bigger than the screen down to it (`workspaceGeometry`; popup and workspace share one saved entry per clip). The overlay scrolls, so an oversized window's corner stays reachable
 - Bounds clamping: 50px minimum visible, top clamped at 0
 - Minimum panel size: 200x150px
 - z-index management: clicked panel goes to front

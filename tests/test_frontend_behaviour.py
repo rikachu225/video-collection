@@ -145,12 +145,14 @@ const rows = (g) => g.children.map((c) => c.style.gridRowEnd);
 const before = { cols: spans(browseGrid), rows: rows(browseGrid) };
 browseGrid.children = [];
 let reads = 0; const real = getComputedStyle; getComputedStyle = (el) => { reads++; return real(el); };
+let captionReads = 0;   // each one makes the browser lay out that card, off-screen ones too
 const items = paths.map((p) => { const card = new FakeTile("video-card", p); browseGrid.appendChild(card);
+  Object.defineProperty(card.children[1], "offsetHeight", { get() { captionReads++; return 40; } });
   return { card, cols: state.currentFolderLayouts[p]?.tileCols }; });
 layoutBentoCards(browseGrid, items, "browse");
-console.log(JSON.stringify({ reads, same: JSON.stringify(before) === JSON.stringify({ cols: spans(browseGrid), rows: rows(browseGrid) }), wide: before.cols[7] }));
+console.log(JSON.stringify({ reads, captionReads, same: JSON.stringify(before) === JSON.stringify({ cols: spans(browseGrid), rows: rows(browseGrid) }), wide: before.cols[7] }));
 """)
-    assert out == {"reads": 1, "same": True, "wide": 3}
+    assert out == {"reads": 1, "captionReads": 1, "same": True, "wide": 3}
 
 
 # ── Clip windows: any size, always the clip's shape ──────────────────────────
@@ -188,7 +190,25 @@ def test_an_oversized_popup_can_be_scrolled_to_its_corner():
     assert re.search(r"overflow:\s*auto", rule)
 
 
-def test_an_enlarged_popup_does_not_take_over_the_workspace():
-    """Popup geometry and workspace panels share one saved entry per clip."""
+def test_releasing_a_resize_over_the_backdrop_does_not_close_the_player():
+    """The shape lock can leave the pointer outside the window; the click that follows mouseup
+    then lands on the overlay, whose click handler closes the popup."""
+    body = APP[APP.index("async function playVideo"):APP.index("// ── Theater ─")]
+    assert re.search(r"e\.target === overlay && !popupDragEnded", body)
+    assert "popupDragEnded = true" in body
+
+
+@needs_node
+def test_an_enlarged_popup_does_not_take_over_the_workspace(tmp_path):
+    """Popup geometry and workspace panels share one saved entry per clip. A resized popup keeps
+    its place there; one bigger than the screen is scaled down to it. A panel the user enlarged
+    in the workspace itself (free: false) is left alone."""
+    out = _sizing(tmp_path, """[
+      workspaceGeometry({ left: 30, top: 40, width: 500, height: 400, free: true }, 1920, 1080),
+      workspaceGeometry({ left: 300, top: 0, width: 3000, height: 5400, free: true }, 1920, 1080),
+      workspaceGeometry({ left: -50, top: 0, width: 3000, height: 1700, free: false }, 1920, 1080)]""")
+    assert out[0] == {"left": 30, "top": 40, "width": 500, "height": 400}
+    assert out[1] == {"left": 300, "top": 0, "width": 540, "height": 972}
+    assert out[2] == {"left": -50, "top": 0, "width": 3000, "height": 1700}
     body = APP[APP.index("async function openWorkspace"):APP.index("function closeWorkspace")]
-    assert "!saved.free" in body
+    assert "workspaceGeometry(saved, window.innerWidth, window.innerHeight)" in body
