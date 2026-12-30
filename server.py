@@ -199,9 +199,6 @@ THEATER_MIN_COLS, THEATER_MAX_COLS = 2, 12
 REMUX_DIR = DATA_DIR / "remux_cache"
 REMUX_DIR.mkdir(exist_ok=True)
 
-# Legacy default path (used only for first-run migration if no config exists)
-_LEGACY_MEDIA_ROOT = None
-
 # Ensure data directory exists
 DATA_DIR.mkdir(exist_ok=True)
 
@@ -257,7 +254,7 @@ def _save_json(path: Path, data):
 
 # ── Config Management ────────────────────────────────────────────
 def _load_config():
-    """Load config. Migrates from hardcoded path on first run."""
+    """Load config; the first run writes the defaults."""
     if CONFIG_FILE.exists():
         cfg = _load_json(CONFIG_FILE, {
             "mediaPaths": [],
@@ -268,18 +265,12 @@ def _load_config():
         cfg.setdefault("theaterName", "My Theater")
         return cfg
 
-    # First run: migrate from legacy hardcoded path
     config = {
         "siteName": "My Collection",
         "theaterName": "My Theater",
         "mediaPaths": [],
         "excludedFolders": ["Scripts", "scripts"]
     }
-    if _LEGACY_MEDIA_ROOT and Path(_LEGACY_MEDIA_ROOT).exists():
-        config["mediaPaths"].append({
-            "path": str(_LEGACY_MEDIA_ROOT),
-            "name": "My Videos"
-        })
     _save_json(CONFIG_FILE, config)
     return config
 

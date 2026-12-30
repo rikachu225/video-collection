@@ -146,9 +146,6 @@ const dom = {
   breadcrumb: $("#breadcrumb"),
   stats: $("#stats"),
   searchInput: $("#search-input"),
-  mainPlayer: $("#main-player"),
-  playerSource: $("#player-source"),
-  playerTitle: $("#player-title"),
   modalOverlay: $("#modal-overlay"),
   playlistNameInput: $("#playlist-name-input"),
   toastContainer: $("#toast-container"),
@@ -335,7 +332,6 @@ $$(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const view = btn.dataset.view;
     if (view === "browse") {
-      $("#view-player").classList.remove("active");
       state.currentFolder = null;
       switchView("browse");
     } else {
@@ -570,7 +566,6 @@ async function openFolder(folderPath, sourceIndex) {
 
   // Ensure browse view is active
   if (state.currentView !== "browse") switchView("browse");
-  $("#view-player").classList.remove("active");
   $("#view-browse").classList.add("active");
 
   // Tile sizes live per-folder alongside popup geometry — load before rendering
@@ -1399,14 +1394,6 @@ async function playVideo(video) {
 
   document.body.appendChild(overlay);
 }
-
-// Legacy back button (still works if anyone's in that view)
-$("#btn-back").addEventListener("click", () => {
-  dom.mainPlayer.pause();
-  dom.mainPlayer.src = "";
-  $("#view-player").classList.remove("active");
-  $("#view-browse").classList.add("active");
-});
 
 // ── Theater ──────────────────────────────────────────────────
 async function addToTheater(video) {
@@ -2943,7 +2930,6 @@ $$("#mobile-tabbar .tab-btn[data-view]").forEach((btn) => {
   btn.addEventListener("click", () => {
     const view = btn.dataset.view;
     if (view === "browse") {
-      $("#view-player").classList.remove("active");
       state.currentFolder = null;
       switchView("browse");
     } else {
@@ -3031,15 +3017,6 @@ function getVideoSrc(clip) {
 }
 
 
-function isDirectVideoUrl(url) {
-  const videoExts = [".mp4", ".webm", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".m4v"];
-  try {
-    const pathname = new URL(url).pathname.toLowerCase();
-    return videoExts.some((ext) => pathname.endsWith(ext));
-  } catch {
-    return false;
-  }
-}
 
 function formatSize(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -3665,10 +3642,6 @@ function applyBranding() {
   // Playlists hint
   const hintEl = $("#brand-playlists-hint");
   if (hintEl) hintEl.textContent = `Add clips to ${theaterName} and save them as a playlist`;
-
-  // Static tooltips that reference theater name
-  const addTheaterBtn = $("#btn-add-theater");
-  if (addTheaterBtn) addTheaterBtn.dataset.tooltip = `Add to ${theaterName}`;
 
   // Settings inputs (prefill current values)
   const siteInput = $("#branding-site-name");
